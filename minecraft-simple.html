@@ -1,0 +1,863 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>简易我的世界</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { overflow: hidden; background: #000; font-family: 'Microsoft YaHei', sans-serif; }
+  canvas { display: block; }
+
+  #crosshair {
+    position: fixed; top: 50%; left: 50%;
+    transform: translate(-50%, -50%);
+    width: 24px; height: 24px;
+    pointer-events: none; z-index: 10;
+  }
+  #crosshair::before, #crosshair::after {
+    content: ''; position: absolute;
+    background: rgba(255,255,255,0.8);
+  }
+  #crosshair::before {
+    top: 50%; left: 0; right: 0; height: 2px;
+    transform: translateY(-50%);
+  }
+  #crosshair::after {
+    left: 50%; top: 0; bottom: 0; width: 2px;
+    transform: translateX(-50%);
+  }
+
+  #hint {
+    position: fixed; top: 50%; left: 50%;
+    transform: translate(-50%, -50%);
+    color: #fff; font-size: 20px;
+    pointer-events: none; z-index: 10;
+    text-shadow: 0 0 10px rgba(0,0,0,0.8);
+    text-align: center;
+    transition: opacity 0.5s;
+  }
+
+  #toolbar {
+    position: fixed; bottom: 12px; left: 50%;
+    transform: translateX(-50%);
+    display: flex; gap: 4px; z-index: 20;
+    background: rgba(0,0,0,0.5);
+    padding: 4px; border-radius: 6px;
+  }
+  .slot {
+    width: 48px; height: 48px;
+    border: 2px solid rgba(255,255,255,0.2);
+    border-radius: 4px;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 24px; cursor: pointer;
+    transition: border-color 0.15s;
+  }
+  .slot.active { border-color: #fff; background: rgba(255,255,255,0.25); }
+  .slot:hover { border-color: rgba(255,255,255,0.6); }
+
+  #info {
+    position: fixed; top: 10px; left: 10px;
+    color: #fff; font-size: 12px;
+    pointer-events: none; z-index: 10;
+    text-shadow: 0 0 6px rgba(0,0,0,0.7);
+    line-height: 1.6;
+  }
+</style>
+</head>
+<body>
+
+<div id="crosshair"></div>
+<div id="hint">🖱️ 点击屏幕开始游戏<br><small>WASD 移动 · Shift 疾跑 · 空格跳跃 · 左键破坏 · 右键放置 · 滚轮切换</small></div>
+<div id="toolbar"></div>
+<div id="info"></div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+
+// ========== 常量 ==========
+const WORLD_W = 48;       // 世界宽度 (X)
+const WORLD_D = 48;       // 世界深度 (Z)
+const WORLD_H = 20;       // 世界最大高度 (Y)
+const GRAVITY = 22;
+const JUMP_SPEED = 9;
+const MOVE_SPEED = 7;
+const PLAYER_HEIGHT = 1.6;
+const PLAYER_RADIUS = 0.25;
+const REACH_DIST = 7;
+
+// 方块类型
+const AIR   = 0;
+const GRASS = 1;
+const DIRT  = 2;
+const STONE = 3;
+const WOOD  = 4;
+const LEAF  = 5;
+const SAND  = 6;
+const PLANK = 7;
+const BRICK = 8;
+
+const BLOCK_INFO = {
+  [GRASS]: { name: '草方块', color: 0x6b8e23, icon: '🟫' },
+  [DIRT]:  { name: '泥土',   color: 0x8b6914, icon: '🟤' },
+  [STONE]: { name: '石头',   color: 0x808080, icon: '🪨' },
+  [WOOD]:  { name: '原木',   color: 0x8b5a2b, icon: '🪵' },
+  [LEAF]:  { name: '树叶',   color: 0x2d6b2d, icon: '🌿' },
+  [SAND]:  { name: '沙子',   color: 0xedc9af, icon: '🏖️' },
+  [PLANK]: { name: '木板',   color: 0xbc8f4f, icon: '🟫' },
+  [BRICK]: { name: '砖块',   color: 0xb53a2a, icon: '🧱' },
+};
+
+// 快捷栏
+const hotbar = [GRASS, DIRT, STONE, WOOD, PLANK, BRICK, SAND, LEAF];
+let selectedBlock = GRASS;
+
+// ========== 场景初始化 ==========
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x87ceeb);
+scene.fog = new THREE.Fog(0x87ceeb, 60, 150);
+
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.1, 200);
+camera.position.set(WORLD_W / 2, 12, WORLD_D + 5);
+camera.lookAt(WORLD_W / 2, 3, WORLD_D / 2);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.1;
+document.body.appendChild(renderer.domElement);
+
+// ========== 光照 ==========
+const ambientLight = new THREE.AmbientLight(0x8899bb, 0.6);
+scene.add(ambientLight);
+
+const sun = new THREE.DirectionalLight(0xfff5e8, 3.5);
+sun.position.set(60, 70, 30);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.camera.near = 0.5;
+sun.shadow.camera.far = 200;
+sun.shadow.camera.left = -60;
+sun.shadow.camera.right = 60;
+sun.shadow.camera.top = 60;
+sun.shadow.camera.bottom = -60;
+sun.shadow.bias = -0.0001;
+scene.add(sun);
+
+const hemi = new THREE.HemisphereLight(0x87ceeb, 0x4a3728, 0.5);
+scene.add(hemi);
+
+// ========== 地面底板 ==========
+const groundGeo = new THREE.PlaneGeometry(400, 400);
+const groundMat = new THREE.MeshStandardMaterial({ color: 0x3a7d3a, roughness: 1 });
+const ground = new THREE.Mesh(groundGeo, groundMat);
+ground.rotation.x = -Math.PI / 2;
+ground.position.set(WORLD_W / 2, -0.01, WORLD_D / 2);
+ground.receiveShadow = true;
+scene.add(ground);
+
+// 水面
+const waterGeo = new THREE.PlaneGeometry(400, 400);
+const waterMat = new THREE.MeshStandardMaterial({
+  color: 0x2a6496, roughness: 0.3, metalness: 0.4, transparent: true, opacity: 0.8
+});
+const water = new THREE.Mesh(waterGeo, waterMat);
+water.rotation.x = -Math.PI / 2;
+water.position.set(WORLD_W / 2, -0.005, WORLD_D / 2);
+scene.add(water);
+
+// ========== 方块纹理生成 ==========
+function createBlockTexture(topColor, sideColor, bottomColor) {
+  const size = 64;
+  const canvas = document.createElement('canvas');
+  canvas.width = size * 3; // side, top, bottom
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+
+  // 侧面 (左)
+  ctx.fillStyle = sideColor;
+  ctx.fillRect(0, 0, size, size);
+  ctx.fillStyle = 'rgba(0,0,0,0.08)';
+  ctx.fillRect(0, 0, size, size);
+  // 边框
+  ctx.strokeStyle = 'rgba(0,0,0,0.15)';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(0.5, 0.5, size - 1, size - 1);
+
+  // 顶面 (中)
+  ctx.fillStyle = topColor;
+  ctx.fillRect(size, 0, size, size);
+  ctx.fillStyle = 'rgba(255,255,255,0.06)';
+  ctx.fillRect(size, 0, size, size);
+  ctx.strokeStyle = 'rgba(0,0,0,0.1)';
+  ctx.strokeRect(size + 0.5, 0.5, size - 1, size - 1);
+
+  // 底面 (右)
+  ctx.fillStyle = bottomColor || sideColor;
+  ctx.fillRect(size * 2, 0, size, size);
+  ctx.fillStyle = 'rgba(0,0,0,0.12)';
+  ctx.fillRect(size * 2, 0, size, size);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.magFilter = THREE.NearestFilter;
+  tex.minFilter = THREE.NearestFilter;
+  return tex;
+}
+
+// 草方块特殊纹理 (侧面绿色渐变到棕色)
+function createGrassTexture() {
+  const size = 64;
+  const canvas = document.createElement('canvas');
+  canvas.width = size * 3;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+
+  // 侧面
+  const sideGrad = ctx.createLinearGradient(0, 0, 0, size);
+  sideGrad.addColorStop(0, '#6b8e23');
+  sideGrad.addColorStop(0.25, '#6b8e23');
+  sideGrad.addColorStop(0.3, '#8b6914');
+  sideGrad.addColorStop(1, '#6b4f14');
+  ctx.fillStyle = sideGrad;
+  ctx.fillRect(0, 0, size, size);
+  ctx.fillStyle = 'rgba(0,0,0,0.06)';
+  ctx.fillRect(0, 0, size, size);
+  ctx.strokeStyle = 'rgba(0,0,0,0.15)';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(0.5, 0.5, size - 1, size - 1);
+
+  // 顶面
+  ctx.fillStyle = '#6b8e23';
+  ctx.fillRect(size, 0, size, size);
+  // 加些草的点缀
+  ctx.fillStyle = '#7ba428';
+  for (let i = 0; i < 20; i++) {
+    ctx.fillRect(size + Math.random() * size, Math.random() * size, 2, 2);
+  }
+  ctx.strokeStyle = 'rgba(0,0,0,0.1)';
+  ctx.strokeRect(size + 0.5, 0.5, size - 1, size - 1);
+
+  // 底面
+  ctx.fillStyle = '#6b4f14';
+  ctx.fillRect(size * 2, 0, size, size);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.magFilter = THREE.NearestFilter;
+  tex.minFilter = THREE.NearestFilter;
+  return tex;
+}
+
+const textures = {
+  [GRASS]: createGrassTexture(),
+  [DIRT]:  createBlockTexture('#8b6914', '#7a5c12', '#5c3d0e'),
+  [STONE]: createBlockTexture('#808080', '#787878', '#686868'),
+  [WOOD]:  createBlockTexture('#b8956e', '#8b5a2b', '#6b3a1b'),
+  [LEAF]:  createBlockTexture('#3a8b3a', '#2d6b2d', '#1d5b1d'),
+  [SAND]:  createBlockTexture('#edc9af', '#e0b896', '#c8a080'),
+  [PLANK]: createBlockTexture('#bc8f4f', '#a07840', '#8b6830'),
+  [BRICK]: createBlockTexture('#b53a2a', '#a03020', '#8b2018'),
+};
+
+// 共享材质 — 每种方块一个，所有同类型方块复用
+// 这是修复崩溃的关键：之前每个方块都创建独立材质，几百个就爆内存
+const sharedMaterials = {
+  [GRASS]: new THREE.MeshLambertMaterial({ map: textures[GRASS] }),
+  [DIRT]:  new THREE.MeshLambertMaterial({ map: textures[DIRT] }),
+  [STONE]: new THREE.MeshLambertMaterial({ map: textures[STONE] }),
+  [WOOD]:  new THREE.MeshLambertMaterial({ map: textures[WOOD] }),
+  [LEAF]:  new THREE.MeshLambertMaterial({ map: textures[LEAF] }),
+  [SAND]:  new THREE.MeshLambertMaterial({ map: textures[SAND] }),
+  [PLANK]: new THREE.MeshLambertMaterial({ map: textures[PLANK] }),
+  [BRICK]: new THREE.MeshLambertMaterial({ map: textures[BRICK] }),
+};
+
+// 共享几何体 — 所有方块共用一个，永远不销毁
+const sharedBoxGeo = new THREE.BoxGeometry(1, 1, 1);
+
+// ========== 世界数据 ==========
+// blocks[y][x][z] = { type, mesh } | null
+const blocks = [];
+for (let y = 0; y < WORLD_H; y++) {
+  blocks[y] = [];
+  for (let x = 0; x < WORLD_W; x++) {
+    blocks[y][x] = [];
+    for (let z = 0; z < WORLD_D; z++) {
+      blocks[y][x][z] = null;
+    }
+  }
+}
+
+// 简易地形生成 — 多层噪声叠加
+function getHeight(x, z) {
+  const nx = x / WORLD_W;
+  const nz = z / WORLD_D;
+  let h = 3;
+  // 大型丘陵
+  h += Math.sin(nx * Math.PI * 1.2) * Math.cos(nz * Math.PI * 1.3) * 4;
+  h += Math.sin(nx * Math.PI * 2.5 + 1.2) * Math.cos(nz * Math.PI * 2.2 + 0.5) * 2.5;
+  // 中型起伏
+  h += Math.sin(nx * Math.PI * 4.3 + 2.8) * Math.cos(nz * Math.PI * 3.9 + 1.7) * 1.5;
+  // 小型细节
+  h += Math.sin(nx * Math.PI * 7.1 + 3.5) * Math.sin(nz * Math.PI * 6.7 + 2.1) * 0.7;
+  h = Math.max(0, Math.min(WORLD_H - 1, Math.round(h)));
+  // 世界边缘是低处（沙滩/水边）
+  const edgeDist = Math.min(x, z, WORLD_W - 1 - x, WORLD_D - 1 - z);
+  if (edgeDist <= 2) h = Math.min(h, 2);
+  if (edgeDist <= 1) h = Math.min(h, 1);
+  return h;
+}
+
+// 生成世界
+function generateWorld() {
+  // 清除旧方块
+  for (let y = 0; y < WORLD_H; y++) {
+    for (let x = 0; x < WORLD_W; x++) {
+      for (let z = 0; z < WORLD_D; z++) {
+        if (blocks[y][x][z] && blocks[y][x][z].mesh) {
+          scene.remove(blocks[y][x][z].mesh);
+          blocks[y][x][z] = null;
+        }
+      }
+    }
+  }
+
+  for (let x = 0; x < WORLD_W; x++) {
+    for (let z = 0; z < WORLD_D; z++) {
+      const height = getHeight(x, z);
+
+      for (let y = 0; y <= height; y++) {
+        let type;
+        if (y === 0) {
+          type = STONE;
+        } else if (y === height) {
+          // 低处用沙子，高处用草
+          type = height <= 2 ? SAND : GRASS;
+        } else if (y >= height - 2) {
+          type = height <= 2 ? SAND : DIRT;
+        } else {
+          type = STONE;
+        }
+
+        const mat = sharedMaterials[type];
+        const mesh = new THREE.Mesh(sharedBoxGeo, mat);
+        mesh.position.set(x + 0.5, y + 0.5, z + 0.5);
+        mesh.castShadow = true;
+        mesh.receiveShadow = true;
+        scene.add(mesh);
+
+        blocks[y][x][z] = { type, mesh };
+      }
+    }
+  }
+
+  // 在世界中散布树木
+  const rng = mulberry32(42); // 固定种子的伪随机
+  for (let i = 0; i < 25; i++) {
+    const tx = Math.floor(rng() * (WORLD_W - 6)) + 3;
+    const tz = Math.floor(rng() * (WORLD_D - 6)) + 3;
+    const th = getHeight(tx, tz);
+    if (th >= 3) { // 只在较高的地方长树
+      placeTree(tx, tz);
+    }
+  }
+}
+
+// 伪随机数生成器 (固定种子，每次生成一样的地形)
+function mulberry32(a) {
+  return function() {
+    a |= 0; a = a + 0x6D2B79F5 | 0;
+    let t = Math.imul(a ^ a >>> 15, 1 | a);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+
+function placeTree(x, z) {
+  const baseY = getHeight(x, z);
+
+  // 树干
+  for (let ty = 1; ty <= 4; ty++) {
+    const by = baseY + ty;
+    if (by < WORLD_H) {
+      const mat = sharedMaterials[WOOD];
+      const mesh = new THREE.Mesh(sharedBoxGeo, mat);
+      mesh.position.set(x + 0.5, by + 0.5, z + 0.5);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      scene.add(mesh);
+      blocks[by][x][z] = { type: WOOD, mesh };
+    }
+  }
+
+  // 树叶
+  const leafMat = sharedMaterials[LEAF];
+  for (let dx = -2; dx <= 2; dx++) {
+    for (let dz = -2; dz <= 2; dz++) {
+      for (let dy = 3; dy <= 5; dy++) {
+        if (Math.abs(dx) === 2 && Math.abs(dz) === 2 && Math.random() > 0.4) continue;
+        if (Math.abs(dx) === 2 && Math.abs(dz) === 2 && dy === 5) continue;
+        const lx = x + dx, lz = z + dz, ly = baseY + dy;
+        if (lx >= 0 && lx < WORLD_W && lz >= 0 && lz < WORLD_D && ly < WORLD_H) {
+          if (!blocks[ly][lx][lz]) {
+            const mesh = new THREE.Mesh(sharedBoxGeo, leafMat);
+            mesh.position.set(lx + 0.5, ly + 0.5, lz + 0.5);
+            mesh.castShadow = true;
+            mesh.receiveShadow = true;
+            scene.add(mesh);
+            blocks[ly][lx][lz] = { type: LEAF, mesh };
+          }
+        }
+      }
+    }
+  }
+}
+
+generateWorld();
+
+// ========== 玩家 ==========
+const player = {
+  velocity: new THREE.Vector3(),
+  onGround: false,
+};
+const playerPos = new THREE.Vector3(WORLD_W / 2, getHeight(Math.floor(WORLD_W / 2), Math.floor(WORLD_D / 2)) + 2, WORLD_D / 2 + 2);
+
+// 指针锁定控制
+const controls = new PointerLockControls(camera, document.body);
+
+document.addEventListener('click', () => {
+  if (!controls.isLocked) {
+    controls.lock();
+  }
+});
+
+controls.addEventListener('lock', () => {
+  document.getElementById('hint').style.opacity = '0';
+});
+
+controls.addEventListener('unlock', () => {
+  document.getElementById('hint').style.opacity = '1';
+});
+
+// 键盘输入
+const keys = {};
+document.addEventListener('keydown', e => { keys[e.code] = true; e.preventDefault(); });
+document.addEventListener('keyup', e => { keys[e.code] = false; e.preventDefault(); });
+
+// 鼠标滚轮切换方块
+document.addEventListener('wheel', (e) => {
+  const idx = hotbar.indexOf(selectedBlock);
+  if (e.deltaY > 0) {
+    selectedBlock = hotbar[(idx + 1) % hotbar.length];
+  } else {
+    selectedBlock = hotbar[(idx - 1 + hotbar.length) % hotbar.length];
+  }
+  updateToolbar();
+});
+
+// 数字键切换
+document.addEventListener('keydown', (e) => {
+  if (e.code >= 'Digit1' && e.code <= 'Digit9') {
+    const idx = parseInt(e.code.replace('Digit', '')) - 1;
+    if (idx < hotbar.length) {
+      selectedBlock = hotbar[idx];
+      updateToolbar();
+    }
+  }
+});
+
+// ========== 工具栏 UI ==========
+function updateToolbar() {
+  const toolbar = document.getElementById('toolbar');
+  toolbar.innerHTML = '';
+  hotbar.forEach((type, i) => {
+    const slot = document.createElement('div');
+    slot.className = 'slot' + (type === selectedBlock ? ' active' : '');
+    slot.textContent = BLOCK_INFO[type].icon;
+    slot.title = `${i + 1}: ${BLOCK_INFO[type].name}`;
+    slot.addEventListener('click', () => {
+      selectedBlock = type;
+      updateToolbar();
+    });
+    toolbar.appendChild(slot);
+  });
+}
+updateToolbar();
+
+// ========== 射线检测 ==========
+const raycaster = new THREE.Raycaster();
+const highlightGeo = new THREE.BoxGeometry(1.02, 1.02, 1.02);
+const highlightMat = new THREE.MeshBasicMaterial({
+  color: 0x000000,
+  wireframe: false,
+  transparent: true,
+  opacity: 0.2,
+  depthTest: true,
+});
+const highlight = new THREE.Mesh(highlightGeo, highlightMat);
+highlight.visible = false;
+scene.add(highlight);
+
+function getTargetBlock() {
+  raycaster.setFromCamera(new THREE.Vector2(0, 0), camera);
+  raycaster.far = REACH_DIST;
+
+  // 用缓存的 mesh 数组（仅包含 REACH_DIST + 2 范围内的方块）
+  const px = playerPos.x, py = playerPos.y, pz = playerPos.z;
+  const range = REACH_DIST + 2;
+  const nearby = allMeshes.filter(m => {
+    const d = m.position.distanceToSquared(playerPos);
+    return d < range * range;
+  });
+
+  const intersects = raycaster.intersectObjects(nearby);
+  if (intersects.length > 0) {
+    const normal = intersects[0].face.normal.clone();
+    normal.transformDirection(intersects[0].object.matrixWorld);
+    const roundedNormal = new THREE.Vector3(
+      Math.round(normal.x),
+      Math.round(normal.y),
+      Math.round(normal.z)
+    );
+
+    const blockPos = intersects[0].object.position.clone();
+    const placePos = blockPos.clone().add(roundedNormal);
+
+    return {
+      block: intersects[0].object,
+      blockPos: blockPos,
+      placePos: placePos,
+      normal: roundedNormal,
+    };
+  }
+  return null;
+}
+
+// ========== 方块操作 ==========
+function destroyBlock(target) {
+  const pos = target.blockPos;
+  const x = Math.round(pos.x - 0.5);
+  const y = Math.round(pos.y - 0.5);
+  const z = Math.round(pos.z - 0.5);
+
+  if (x >= 0 && x < WORLD_W && y >= 0 && y < WORLD_H && z >= 0 && z < WORLD_D) {
+    const entry = blocks[y][x][z];
+    if (entry && entry.mesh) {
+      scene.remove(entry.mesh);
+      // 从缓存中移除
+      const idx = allMeshes.indexOf(entry.mesh);
+      if (idx !== -1) allMeshes.splice(idx, 1);
+      // 几何体和材质都是共享的，不销毁
+      blocks[y][x][z] = null;
+    }
+  }
+}
+
+function placeBlock(target) {
+  const pos = target.placePos;
+  const x = Math.round(pos.x - 0.5);
+  const y = Math.round(pos.y - 0.5);
+  const z = Math.round(pos.z - 0.5);
+
+  // 检查是否在玩家位置
+  const playerMinX = playerPos.x - PLAYER_RADIUS;
+  const playerMaxX = playerPos.x + PLAYER_RADIUS;
+  const playerMinZ = playerPos.z - PLAYER_RADIUS;
+  const playerMaxZ = playerPos.z + PLAYER_RADIUS;
+  const playerMinY = playerPos.y - PLAYER_HEIGHT;
+  const playerMaxY = playerPos.y + 0.1;
+
+  if (x + 1 > playerMinX && x < playerMaxX &&
+      y + 1 > playerMinY && y < playerMaxY &&
+      z + 1 > playerMinZ && z < playerMaxZ) {
+    return; // 不能放在玩家身上
+  }
+
+  if (x >= 0 && x < WORLD_W && y >= 0 && y < WORLD_H && z >= 0 && z < WORLD_D) {
+    if (!blocks[y][x][z]) {
+      const mat = sharedMaterials[selectedBlock];
+      const mesh = new THREE.Mesh(sharedBoxGeo, mat);
+      mesh.position.set(x + 0.5, y + 0.5, z + 0.5);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      scene.add(mesh);
+      blocks[y][x][z] = { type: selectedBlock, mesh };
+      allMeshes.push(mesh); // 加入缓存
+    }
+  }
+}
+
+// 鼠标点击
+document.addEventListener('mousedown', (e) => {
+  if (!controls.isLocked) return;
+  const target = getTargetBlock();
+  if (!target) return;
+
+  if (e.button === 0) {
+    // 左键：破坏
+    destroyBlock(target);
+  } else if (e.button === 2) {
+    // 右键：放置
+    placeBlock(target);
+  }
+});
+
+document.addEventListener('contextmenu', e => e.preventDefault());
+
+// ========== 碰撞检测 ==========
+function checkCollision(pos) {
+  const minX = pos.x - PLAYER_RADIUS;
+  const maxX = pos.x + PLAYER_RADIUS;
+  const minY = pos.y - PLAYER_HEIGHT;
+  const maxY = pos.y;
+  const minZ = pos.z - PLAYER_RADIUS;
+  const maxZ = pos.z + PLAYER_RADIUS;
+
+  // 只检查玩家附近的方块（扩大一圈防止快速移动穿模）
+  const bx0 = Math.max(0, Math.floor(minX) - 1);
+  const bx1 = Math.min(WORLD_W - 1, Math.floor(maxX) + 1);
+  const by0 = Math.max(0, Math.floor(minY) - 1);
+  const by1 = Math.min(WORLD_H - 1, Math.floor(maxY) + 1);
+  const bz0 = Math.max(0, Math.floor(minZ) - 1);
+  const bz1 = Math.min(WORLD_D - 1, Math.floor(maxZ) + 1);
+
+  for (let y = by0; y <= by1; y++) {
+    for (let x = bx0; x <= bx1; x++) {
+      for (let z = bz0; z <= bz1; z++) {
+        if (!blocks[y] || !blocks[y][x] || !blocks[y][x][z]) continue;
+
+        const bmaxX = x + 1, bmaxY = y + 1, bmaxZ = z + 1;
+
+        if (maxX > x && minX < bmaxX &&
+            maxY > y && minY < bmaxY &&
+            maxZ > z && minZ < bmaxZ) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+// ========== 游戏循环 ==========
+const clock = new THREE.Clock();
+
+// 动画状态
+const anim = {
+  bobPhase: 0,         // 走路摆动相位
+  walkSpeed: 10,       // 摆动频率
+  bobAmpV: 0.06,       // 垂直摆动幅度
+  bobAmpH: 0.03,       // 水平摆动幅度
+  isWalking: false,
+  jumpDip: 0,          // 跳跃/落地时的镜头下沉
+  landShake: 0,        // 落地震动
+};
+
+// 缓存所有方块 mesh，提高射线检测性能
+const allMeshes = [];
+function rebuildMeshCache() {
+  allMeshes.length = 0;
+  for (let y = 0; y < WORLD_H; y++) {
+    for (let x = 0; x < WORLD_W; x++) {
+      for (let z = 0; z < WORLD_D; z++) {
+        if (blocks[y][x][z] && blocks[y][x][z].mesh) {
+          allMeshes.push(blocks[y][x][z].mesh);
+        }
+      }
+    }
+  }
+}
+rebuildMeshCache();
+
+function update(dt) {
+  if (!controls.isLocked) return;
+
+  // 限制 dt
+  dt = Math.min(dt, 0.1);
+
+  // 移动方向
+  const moveDir = new THREE.Vector3();
+  const forward = new THREE.Vector3();
+  camera.getWorldDirection(forward);
+  forward.y = 0;
+  forward.normalize();
+  const right = new THREE.Vector3();
+  right.crossVectors(forward, new THREE.Vector3(0, 1, 0)).normalize();
+
+  if (keys['KeyW']) moveDir.add(forward);
+  if (keys['KeyS']) moveDir.sub(forward);
+  if (keys['KeyA']) moveDir.sub(right);
+  if (keys['KeyD']) moveDir.add(right);
+
+  const isMoving = moveDir.length() > 0;
+  const isSprinting = isMoving && keys['ShiftLeft'];
+  const currentSpeed = isSprinting ? MOVE_SPEED * 1.6 : MOVE_SPEED;
+  if (isMoving) {
+    moveDir.normalize();
+    moveDir.multiplyScalar(currentSpeed * dt);
+  }
+
+  // 重力
+  const wasOnGround = player.onGround;
+  player.velocity.y -= GRAVITY * dt;
+
+  // 跳跃
+  if (keys['Space'] && player.onGround) {
+    player.velocity.y = JUMP_SPEED;
+    player.onGround = false;
+    anim.jumpDip = 0.12; // 起跳瞬间微微下沉
+  }
+
+  // 分轴移动检测
+  // X 轴
+  const newX = playerPos.x + moveDir.x;
+  const testX = playerPos.clone();
+  testX.x = newX;
+  if (!checkCollision(testX)) {
+    playerPos.x = newX;
+  }
+
+  // Z 轴
+  const newZ = playerPos.z + moveDir.z;
+  const testZ = playerPos.clone();
+  testZ.z = newZ;
+  if (!checkCollision(testZ)) {
+    playerPos.z = newZ;
+  }
+
+  // Y 轴 (重力)
+  const newY = playerPos.y + player.velocity.y * dt;
+  const testY = playerPos.clone();
+  testY.y = newY;
+  if (!checkCollision(testY)) {
+    playerPos.y = newY;
+    player.onGround = false;
+  } else {
+    // 撞到天花板或地面
+    if (player.velocity.y < 0) {
+      if (!wasOnGround && player.onGround === false) {
+        // 刚刚落地
+        anim.landShake = Math.abs(player.velocity.y) * 0.03;
+        anim.jumpDip = -0.06;
+      }
+      player.onGround = true;
+    }
+    player.velocity.y = 0;
+  }
+
+  // 走路摆动动画（疾跑时摆动更快）
+  anim.isWalking = isMoving && player.onGround;
+  if (anim.isWalking) {
+    const bobRate = isSprinting ? anim.walkSpeed * 1.6 : anim.walkSpeed;
+    anim.bobPhase += dt * bobRate;
+  } else if (player.onGround) {
+    // 静止时缓慢归位
+    anim.bobPhase *= Math.exp(-8 * dt);
+  }
+
+  // 跳跃/落地下沉衰减
+  anim.jumpDip *= Math.exp(-12 * dt);
+  anim.landShake *= Math.exp(-10 * dt);
+  if (Math.abs(anim.jumpDip) < 0.001) anim.jumpDip = 0;
+  if (Math.abs(anim.landShake) < 0.001) anim.landShake = 0;
+
+  // 计算摆动偏移（疾跑时幅度更大）
+  let bobY = 0, bobX = 0;
+  if (anim.isWalking) {
+    const ampMul = isSprinting ? 1.5 : 1.0;
+    bobY = Math.sin(anim.bobPhase * 2) * anim.bobAmpV * ampMul;
+    bobX = Math.sin(anim.bobPhase) * anim.bobAmpH * ampMul;
+  } else {
+    // 静止呼吸式微动
+    bobY = Math.sin(anim.bobPhase) * 0.008;
+  }
+
+  // 落地震动
+  const shakeX = Math.sin(anim.bobPhase * 3.7) * anim.landShake;
+  const shakeY = Math.abs(Math.cos(anim.bobPhase * 2.3)) * anim.landShake * 0.6;
+
+  // 限制玩家在世界范围内
+  playerPos.x = Math.max(PLAYER_RADIUS, Math.min(WORLD_W - PLAYER_RADIUS, playerPos.x));
+  playerPos.z = Math.max(PLAYER_RADIUS, Math.min(WORLD_D - PLAYER_RADIUS, playerPos.z));
+  if (playerPos.y < -10) {
+    // 掉出世界，重生
+    const spawnX = Math.floor(WORLD_W / 2);
+    const spawnZ = Math.floor(WORLD_D / 2);
+    playerPos.set(spawnX + 0.5, getHeight(spawnX, spawnZ) + 2, spawnZ + 0.5);
+    player.velocity.set(0, 0, 0);
+    anim.jumpDip = 0;
+    anim.landShake = 0;
+  }
+
+  // 更新相机（包含动画偏移）
+  const cameraTarget = playerPos.clone();
+  cameraTarget.y += bobY + anim.jumpDip + shakeY;
+  // 水平偏移沿相机右侧方向
+  const camRight = new THREE.Vector3();
+  camRight.crossVectors(forward, new THREE.Vector3(0, 1, 0)).normalize();
+  cameraTarget.x += camRight.x * (bobX + shakeX);
+  cameraTarget.z += camRight.z * (bobX + shakeX);
+  camera.position.copy(cameraTarget);
+
+  // 高亮目标方块
+  const target = getTargetBlock();
+  if (target) {
+    highlight.position.copy(target.blockPos);
+    highlight.visible = true;
+  } else {
+    highlight.visible = false;
+  }
+}
+
+function animate() {
+  requestAnimationFrame(animate);
+
+  const dt = clock.getDelta();
+  update(dt);
+
+  // 更新信息
+  const info = document.getElementById('info');
+  const bx = Math.round(playerPos.x - 0.5);
+  const by = Math.round(playerPos.y);
+  const bz = Math.round(playerPos.z - 0.5);
+  info.textContent =
+    `位置: ${playerPos.x.toFixed(1)}, ${playerPos.y.toFixed(1)}, ${playerPos.z.toFixed(1)} | ` +
+    `手持: ${BLOCK_INFO[selectedBlock].name} | ` +
+    `按 1-${hotbar.length} 或滚轮切换方块`;
+
+  renderer.render(scene, camera);
+}
+
+// 窗口大小调整
+window.addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+// 开始游戏
+animate();
+
+console.log('🎮 简易我的世界已就绪！');
+console.log('  WASD - 移动');
+console.log('  Shift - 疾跑');
+console.log('  空格 - 跳跃');
+console.log('  鼠标左键 - 破坏方块');
+console.log('  鼠标右键 - 放置方块');
+console.log('  滚轮 / 数字键 1-8 - 切换方块');
+console.log('  点击屏幕开始游戏');
+</script>
+</body>
+</html>
